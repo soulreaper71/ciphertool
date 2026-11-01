@@ -26,7 +26,7 @@ boot.geometry(f"{boot_width}x{boot_height}+{horizontal_pos}+{vertical_pos}")
 boot.configure(background='#FFF5E6')
 
 
-style = ttk.Style()
+global style = ttk.Style()
 style.configure("title.TLabel", font=("Praetorium BB",24,'bold'),foreground='#7F2122',padx=3,pady=3)
 
 greeting_label = ttk.Label(master=boot, style='title.TLabel', background=boot.cget("background"))
@@ -51,6 +51,9 @@ def main():
     root.title("Julius — Classical Cipher De/Encoder")
     root.geometry(f"{root_width}x{root_height}+{horizontal_pos}+{vertical_pos}")
     root.configure(background='#FFF5E6')
+    
+    title = ttk.Label(master=root, text="Julius, the codec for classical ciphers", style='title.TLabel', background=root.cget("background"))
+    title.pack()
 
 
     root.mainloop()
