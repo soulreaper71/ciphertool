@@ -10,7 +10,7 @@ def splash_animation(letter=0):
     greeting_label.config(text=full_text[:letter + 1])
 
     if letter < len(full_text) - 1:
-        boot.after(500, splash_animation, letter + 1)
+        boot.after(100, splash_animation, letter + 1)
 
 boot = tk.Tk()
 
