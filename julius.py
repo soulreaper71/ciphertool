@@ -6,6 +6,8 @@ import threading
 import time
 import sys
 import re
+import ctypes
+import ctypes.util
 
 widget_scale = 1.2
 
@@ -975,8 +977,22 @@ def build_cipher_ui(window, spec):
         "after_id": None, "solve_notes": [], "results": [], "result_buttons": [],
     }
 
-    main_frame = ctk.CTkFrame(master=window, fg_color=palette["panel"])
-    main_frame.grid(row=3, column=0, sticky="nsew", padx=20, pady=20)
+    # the whole interface lives in a scrollable area, so nothing gets squeezed out of
+    # view when the window is short (the playfair key grid is tall)
+    scroller = ctk.CTkScrollableFrame(
+        master=window, fg_color=palette["window"], corner_radius=0,
+        scrollbar_fg_color=palette["window"], scrollbar_button_color=palette["text"],
+        scrollbar_button_hover_color=palette["hover_text"])
+    scroller.grid(row=3, column=0, sticky="nsew")
+    scroller.columnconfigure(0, weight=1)
+    scroller.rowconfigure(0, weight=1)
+    # when the window is taller than the content, the content stretches to fill it
+    scroller._parent_canvas.bind(
+        "<Configure>", lambda e: scroller.rowconfigure(0, minsize=e.height), add="+")
+    ui["scroller"] = scroller
+
+    main_frame = ctk.CTkFrame(master=scroller, fg_color=palette["panel"])
+    main_frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
     main_frame.columnconfigure(0, weight=1)
     main_frame.rowconfigure(3, weight=1)
     main_frame.rowconfigure(7, weight=1)
@@ -1076,6 +1092,60 @@ def make_opener(spec, button):
 
 # ---------- window handling ----------
 
+def _remove_x11_decorations(window):
+    # Asks the window manager (mutter, KWin, ...) not to draw a titlebar by setting
+    # _MOTIF_WM_HINTS. Unlike overrideredirect or -type splash/utility, the window
+    # stays a normal managed window, so iconify() and the taskbar keep working.
+    window.update_idletasks()
+    libx11 = ctypes.util.find_library("X11")
+    if not libx11:
+        return
+    x11 = ctypes.CDLL(libx11)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+        ctypes.POINTER(ctypes.c_uint)]
+    x11.XChangeProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return
+    try:
+        atom = x11.XInternAtom(display, b"_MOTIF_WM_HINTS", 0)
+        # Tk reparents every toplevel into a wrapper window, and that wrapper is what
+        # the window manager treats as the client, so the hint goes on both
+        inner = window.winfo_id()
+        root_id, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        x11.XQueryTree(display, inner, ctypes.byref(root_id), ctypes.byref(parent),
+                       ctypes.byref(children), ctypes.byref(count))
+        if children:
+            x11.XFree(children)
+        # flags = decorations field is valid, decorations = none
+        hints = (ctypes.c_long * 5)(2, 0, 0, 0, 0)
+        for target in (inner, parent.value):
+            if target:
+                x11.XChangeProperty(display, target, atom, atom, 32, 0, hints, 5)
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def strip_titlebar(window):
+    if sys.platform.startswith("linux"):
+        try:
+            _remove_x11_decorations(window)
+        except Exception as error:
+            print("could not remove titlebar:", error)
+    else:
+        window.overrideredirect(True)
+
 def release_button(event, win, button):
     if event.widget == win:
         try:
@@ -1095,19 +1165,9 @@ def create_cipher_window(title,button,width=600,height=900):
     win.columnconfigure(0,weight=1)
     win.rowconfigure(3,weight=1)
     win.focus_set()
-    if sys.platform.startswith('linux'):
-        win.wm_attributes('-type', 'splash')
-    else:
-        win.overrideredirect(True)
+    strip_titlebar(win)
 
     create_title_bar(win,title_text=title)
-
-    win.update_idletasks()
-
-    if sys.platform.startswith("linux"):
-        win.wm_attributes('-type', 'utility')
-    else:
-        win.overrideredirect(True)
 
     button.configure(state="disabled")
     win.bind("<Destroy>", lambda e: release_button(e, win, button))
@@ -1193,10 +1253,7 @@ def splash_animation():
     full_text = "Welcome to Julius..."
     typed_text = ""
 
-    if sys.platform.startswith('linux'):
-        root.wm_attributes('-type','splash')
-    else:
-        root.overrideredirect(True)
+    strip_titlebar(root)
 
     root_width = 500
     root_height = 300
@@ -1213,47 +1270,42 @@ def splash_animation():
         greeting_label.configure(text=typed_text)
         greeting_label.update()
         time.sleep(0.1)
-
-
+        
 
 def maximise_window(window, button):
 
-    fullscreen_width = int(window.winfo_screenwidth())
-    fullscreen_height = int(window.winfo_screenheight())
+    maximised = getattr(window, "is_maximised", False)
 
-    if not getattr(window, "is_maximised", False):
-
+    if sys.platform.startswith('linux'):
+        window.attributes('-zoomed', not maximised)
+    elif not maximised:
         window.prev_geometry = window.geometry()
-
-        window.geometry(f"{fullscreen_width}x{fullscreen_height}+0+0")
-        window.is_maximised = True
-        button.configure(text="⮺")
-        window.update()
+        window.geometry(f"{window.winfo_screenwidth()}x{window.winfo_screenheight()}+0+0")
     else:
-        if sys.platform.startswith('linux'):
-            window.wm_attributes('-type', 'normal')
-        else:
-            window.overrideredirect(True)
+        window.overrideredirect(True)
         window.update_idletasks()
-        saved_geometry = getattr(window, "prev_geometry", f"{root_width}x{root_height}+100+0")
-        window.geometry(saved_geometry)
-        button.configure(text="☐")
-        window.is_maximised = False
-        window.update_idletasks()
+        window.geometry(getattr(window, "prev_geometry", f"{root_width}x{root_height}+100+0"))
+
+    window.is_maximised = not maximised
+    button.configure(text="☐" if maximised else "⮺")
+    window.update_idletasks()
 
 
 def check_window_state(window):
-
+    # windows only: keeps the borderless window borderless after it is restored
     if window.state() != "iconic":
         window.overrideredirect(True)
-        window.update_idletasks()
+        window.after(300, lambda: check_window_state(window))
+
     else:
         window.after(300, lambda: check_window_state(window))
+        window.state("iconic")
 
 
 def minimise_window(window):
 
     if sys.platform.startswith('linux'):
+        # the window is still a normal managed window here, so this just works
         window.iconify()
     else:
         window.update_idletasks()
@@ -1320,7 +1372,6 @@ root.title("Julius — Classical Cipher De/Encoder")
 root.geometry(f"{root_width}x{root_height}+{horizontal_pos_root}+0")
 root.configure(fg_color=palette["window"])
 root.columnconfigure(0,weight=1)
-root.overrideredirect(False)
 create_title_bar(root,title_text="Julius - Classical Cipher Tool")
 
 
@@ -1336,9 +1387,7 @@ for index, spec in enumerate(cipher_specs):
 footer_label = ctk.CTkLabel(master=root,fg_color=palette["window"],text="Select a cipher to begin...",font=ui_font("card",18,"bold"),text_color=palette["text"])
 footer_label.grid(row=5,column=0,pady=50,sticky="s")
 
-if sys.platform.startswith('linux'):
-    root.wm_attributes('-type', 'utility')
-else:
+if not sys.platform.startswith('linux'):
     root.overrideredirect(True)
 
 root.resize_grip.lift()
